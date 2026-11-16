@@ -1,6 +1,15 @@
 # Changelog
 
 
+## Unreleased
+
+- security: Bound the size of inflated HTTP-Redirect messages in
+  `s_utils.decode_base64_and_inflate()` with a streaming, chunked
+  decompression that rejects payloads expanding past
+  `MAX_INFLATED_SIZE` (10 MiB) via `BadRequest`, preventing
+  decompression-bomb memory amplification before signature verification.
+
+
 ## v7.5.5 (2026-09-17)
 
 - Resolve CVE-2026-26007 by migrating to the from pyOpenSSL to the cryptography APIs

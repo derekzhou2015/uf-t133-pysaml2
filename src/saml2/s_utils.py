@@ -75,6 +75,13 @@ class UnravelError(Exception):
     pass
 
 
+# Maximum number of bytes an inflated SAML message may occupy. Messages
+# received over the HTTP-Redirect binding are DEFLATE-compressed, so without
+# a cap a small compressed payload can expand by several orders of magnitude
+# (a "decompression bomb") and exhaust the process memory.
+MAX_INFLATED_SIZE = 10 * 1024 * 1024
+
+
 EXCEPTION2STATUS = {
     VersionMismatch: samlp.STATUS_VERSION_MISMATCH,
     UnknownPrincipal: samlp.STATUS_UNKNOWN_PRINCIPAL,
@@ -141,14 +148,59 @@ def valid_email(emailaddress, domains=GENERIC_DOMAINS):
         return False  # Email address has funny characters.
 
 
-def decode_base64_and_inflate(string):
+def decode_base64_and_inflate(string, maxsize=MAX_INFLATED_SIZE):
     """base64 decodes and then inflates according to RFC1951
 
+    The inflation is performed as a bounded stream: the output is assembled
+    in fixed-size chunks and rejected as soon as it exceeds ``maxsize``, so
+    the peak memory use stays within a small constant factor of ``maxsize``
+    even when the compressed payload is a decompression bomb.
+
     :param string: a deflated and encoded string
+    :param maxsize: maximum allowed size in bytes of the inflated data.
+        Pass ``None`` to disable the bound.
     :return: the string after decoding and inflating
+    :raises BadRequest: if the inflated data exceeds ``maxsize``
+    :raises zlib.error: if the compressed data is malformed or truncated,
+        matching the behaviour of the previous implementation
     """
 
-    return zlib.decompress(base64.b64decode(string), -15)
+    decompressor = zlib.decompressobj(-15)
+    inflated = []
+    total = 0
+    # A chunk larger than any legitimate SAML message, yet small enough that
+    # a single decompress() call cannot allocate an unbounded buffer.
+    chunk_size = 1024 * 1024
+    compressed = base64.b64decode(string)
+
+    while compressed:
+        chunk = decompressor.decompress(compressed, chunk_size)
+        if decompressor.unconsumed_tail:
+            # The output limit of this decompress() call was reached; feed
+            # the still-consumed part again on the next iteration.
+            compressed = decompressor.unconsumed_tail
+        else:
+            # All input was consumed; anything left over belongs to data
+            # following the deflate stream (ignored, as zlib.decompress did).
+            compressed = b""
+        inflated.append(chunk)
+        total += len(chunk)
+        if maxsize is not None and total > maxsize:
+            raise BadRequest(f"Inflated message exceeds maximum allowed size of {maxsize} bytes")
+
+    # flush() surfaces truncated/invalid streams as zlib.error, just like
+    # the one-shot zlib.decompress() call used previously. A truncated stream
+    # does not raise on its own: decompressobj simply never reaches the end
+    # of the stream, so the eof flag has to be checked explicitly.
+    tail = decompressor.flush()
+    if not decompressor.eof:
+        raise zlib.error("Error -5 while decompressing data: incomplete or truncated stream")
+    inflated.append(tail)
+    total += len(tail)
+    if maxsize is not None and total > maxsize:
+        raise BadRequest(f"Inflated message exceeds maximum allowed size of {maxsize} bytes")
+
+    return b"".join(inflated)
 
 
 def deflate_and_base64_encode(string_val):

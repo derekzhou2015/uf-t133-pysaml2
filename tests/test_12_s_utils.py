@@ -1,6 +1,9 @@
 # !/usr/bin/env python
 
 import base64
+import zlib
+
+import pytest
 
 from pathutils import full_path
 
@@ -8,6 +11,7 @@ from saml2 import s_utils as utils
 from saml2 import saml
 from saml2 import samlp
 from saml2.argtree import set_arg
+from saml2.s_utils import BadRequest
 from saml2.s_utils import do_attribute_statement
 from saml2.saml import NAME_FORMAT_URI
 from saml2.saml import Attribute
@@ -73,6 +77,69 @@ def test_inflate_then_deflate():
     if not isinstance(bis, bytes):
         bis = bis.encode("utf-8")
     assert bis == txt
+
+
+def test_inflate_oversize_rejected():
+    # A highly compressible payload: a few KB on the wire expands well past
+    # the configured limit, i.e. a decompression bomb.
+    inflated = b"\x00" * (200 * 1024)
+    compressed = utils.deflate_and_base64_encode(inflated)
+    assert len(compressed) < len(inflated) // 50
+
+    with pytest.raises(BadRequest):
+        utils.decode_base64_and_inflate(compressed, maxsize=1024)
+
+
+def test_inflate_oversize_default_limit():
+    # The library default must reject messages inflating past MAX_INFLATED_SIZE.
+    inflated = b"\x00" * (utils.MAX_INFLATED_SIZE + 1024)
+    compressed = utils.deflate_and_base64_encode(inflated)
+
+    with pytest.raises(BadRequest):
+        utils.decode_base64_and_inflate(compressed)
+
+
+def test_inflate_size_limit_boundary():
+    # Exactly maxsize bytes is accepted; one byte more is rejected.
+    payload = b"B" * 512
+    encoded = utils.deflate_and_base64_encode(payload)
+    assert utils.decode_base64_and_inflate(encoded, maxsize=512) == payload
+
+    with pytest.raises(BadRequest):
+        utils.decode_base64_and_inflate(utils.deflate_and_base64_encode(b"C" * 513), maxsize=512)
+
+
+def test_inflate_limit_disabled():
+    # maxsize=None restores the unbounded behaviour for callers that need it.
+    inflated = b"A" * (200 * 1024)
+    encoded = utils.deflate_and_base64_encode(inflated)
+    assert utils.decode_base64_and_inflate(encoded, maxsize=None) == inflated
+
+
+def test_inflate_malformed_inputs_raise_zlib_error():
+    # The bounded implementation must keep the previous zlib.error semantics
+    # for malformed and truncated streams.
+    raw_stream = zlib.compress(b"hello world")[2:-4]
+    cases = {
+        "garbage": base64.b64encode(b"not a deflate stream at all"),
+        "empty": base64.b64encode(b""),
+        "truncated": base64.b64encode(raw_stream[:-3]),
+    }
+    for payload in cases.values():
+        with pytest.raises(zlib.error):
+            utils.decode_base64_and_inflate(payload, maxsize=1024)
+
+    # Bytes trailing a valid deflate stream are ignored, as zlib.decompress did.
+    with_trailing = base64.b64encode(raw_stream + b"JUNK")
+    assert utils.decode_base64_and_inflate(with_trailing) == b"hello world"
+
+
+def test_inflate_normal_loopback_multichunk():
+    # Output larger than the internal chunk size exercises the
+    # unconsumed_tail streaming path while staying under the limit.
+    txt = ("0123456789ABCDEF" * 200000).encode("utf-8")
+    encoded = utils.deflate_and_base64_encode(txt)
+    assert utils.decode_base64_and_inflate(encoded, maxsize=4 * 1024 * 1024) == txt
 
 
 def test_status_success():
